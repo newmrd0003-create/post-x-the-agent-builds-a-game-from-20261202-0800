@@ -1,0 +1,587 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>SKY HOOK — grapple-swing arcade</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #070312; }
+  canvas { display: block; touch-action: none; }
+  #hint { position: fixed; left: 0; right: 0; bottom: 14px; text-align: center;
+    color: #8d7fc0; font: 14px/1.4 system-ui, sans-serif; pointer-events: none;
+    text-shadow: 0 1px 6px #000; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hint">HOLD to hook &nbsp;·&nbsp; RELEASE to fly &nbsp;·&nbsp; arrows steer &nbsp;·&nbsp; Space works too</div>
+<script>
+'use strict';
+/* SKY HOOK — a fast vertical grapple-swing arcade game.
+   You are a little robot with a grappling hook, climbing an endless neon
+   night-city skyline. Hold to aim and fire the hook at the next rooftop
+   anchor, release to swing, build momentum, and let go at the peak to fly
+   to the next anchor. Miss an anchor and you fall. Collect glowing energy
+   cells mid-flight for points, dodge drones that drift across the gaps,
+   and climb as high as you can in 60 seconds. Score = height + cells.
+   One life, instant restart. Built from a single prompt, no libraries. */
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+
+function resize() {
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---- seeded RNG (demo mode uses a fixed seed so a run is reproducible) ----
+const params = new URLSearchParams(location.search);
+const DEMO = params.get('demo') === '1';
+const SEED = parseInt(params.get('seed') || '7', 10) || 7;
+// ?demo=1&manual=1: no rAF loop — the caller advances the game with
+// window.__skyhook.step(n) and screenshots each frame. Used only to render
+// the video's gameplay frames deterministically from the real game.
+const MANUAL = DEMO && params.get('manual') === '1';
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rng = DEMO ? mulberry32(SEED) : Math.random;
+
+// ---- world ----
+const GRAV = 1500;        // px/s^2
+const HOOK_RANGE = 560;   // px
+const GAME_TIME = 60;     // seconds
+const STEP = 1 / 60;
+
+let state = 'title';      // title | playing | over
+let robot, camY, startY, anchors, cells, drones, buildings;
+let maxHeightPx = 0, cellsGot = 0, timeLeft = GAME_TIME, elapsed = 0;
+let holding = false, hooked = null, ropeLen = 0, hookAnim = 0;
+let keys = {};
+let particles = [];
+let best = 0;
+try { best = parseInt(localStorage.getItem('skyhook-best') || '0', 10) || 0; } catch (e) { best = 0; }
+
+function hash(n) { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); }
+
+function buildCity() {
+  // Three parallax skyline layers, generated per 400px band, deterministic.
+  buildings = [];
+  for (let layer = 0; layer < 3; layer++) {
+    const bandH = 420, wMin = 90 + layer * 40, wMax = 200 + layer * 60;
+    const list = [];
+    for (let band = -6; band < 60; band++) {
+      let x = -40;
+      while (x < 2400) {
+        const w = wMin + hash(band * 7 + layer * 13 + x) * (wMax - wMin);
+        const h = 120 + hash(band * 3 + layer * 29 + x * 1.7) * (layer === 0 ? 260 : layer === 1 ? 420 : 620);
+        list.push({ x, y: band * bandH, w, h, seed: hash(band + layer * 91 + x) });
+        x += w + 14 + hash(x + band) * 60;
+      }
+    }
+    buildings.push(list);
+  }
+}
+
+function genAnchor(prev, idx) {
+  const y = prev.y - (120 + rng() * 70);
+  let x = prev.x + (rng() - 0.5) * 520;
+  x = Math.max(70, Math.min(W - 70, x));
+  return { x, y, idx, pulse: rng() * 6.28 };
+}
+
+function reset() {
+  startY = H - 220;
+  robot = { x: W / 2, y: startY, vx: 0, vy: 0, r: 16, face: 1 };
+  camY = 0;
+  anchors = [{ x: W / 2, y: startY - 10, idx: 0, pulse: 0 }];
+  for (let i = 1; i < 40; i++) anchors.push(genAnchor(anchors[i - 1], i));
+  cells = [];
+  for (let i = 1; i < anchors.length; i++) {
+    if (rng() < 0.7) {
+      cells.push({
+        x: (anchors[i - 1].x + anchors[i].x) / 2 + (rng() - 0.5) * 160,
+        y: (anchors[i - 1].y + anchors[i].y) / 2 + (rng() - 0.5) * 60,
+        got: false, ph: rng() * 6.28
+      });
+    }
+  }
+  drones = [];
+  for (let i = 0; i < 26; i++) {
+    drones.push({
+      y: startY - 500 - i * 520 - rng() * 220,
+      x: rng() * W, vx: (70 + rng() * 90) * (rng() < 0.5 ? -1 : 1),
+      ph: rng() * 6.28
+    });
+  }
+  maxHeightPx = 0; cellsGot = 0; timeLeft = GAME_TIME; elapsed = 0;
+  holding = false; hooked = null; ropeLen = 0; hookAnim = 0; particles = [];
+  buildCity();
+}
+
+function nearestAnchor() {
+  let bestA = null, bestD = HOOK_RANGE;
+  for (const a of anchors) {
+    if (a.y > robot.y - 20) continue;              // only anchors above
+    const dx = a.x - robot.x, dy = a.y - robot.y;
+    const d = Math.hypot(dx, dy);
+    if (d < bestD) { bestD = d; bestA = a; }
+  }
+  return bestA;
+}
+
+let lastReleaseAt = -10;
+function fireHook() {
+  if (elapsed - lastReleaseAt < 0.3) return false;   // let go properly before re-hooking
+  const a = nearestAnchor();
+  if (!a) return false;
+  hooked = a;
+  hookedAt = elapsed;
+  ropeLen = Math.max(70, Math.hypot(a.x - robot.x, a.y - robot.y));
+  hookAnim = 0.12;
+  burst(robot.x, robot.y, 6, '#2ee6ff');
+  return true;
+}
+
+function burst(x, y, n, color) {
+  for (let i = 0; i < n; i++) {
+    const a = rng() * 6.283, sp = 60 + rng() * 160;
+    particles.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0.5 + rng() * 0.3, color });
+  }
+}
+
+function die(reason) {
+  if (state !== 'playing') return;
+  state = 'over';
+  hooked = null;
+  burst(robot.x, robot.y, 26, '#ff2e88');
+  burst(robot.x, robot.y, 14, '#ffe14d');
+  const sc = score();
+  if (sc > best) {
+    best = sc;
+    try { localStorage.setItem('skyhook-best', String(best)); } catch (e) { /* private mode */ }
+  }
+  window.__skyhook.death = reason;
+}
+
+function score() {
+  return Math.floor(maxHeightPx / 10) + cellsGot * 100;
+}
+
+function step(dt) {
+  elapsed += dt;
+  if (state !== 'playing') return;
+  timeLeft -= dt;
+  if (timeLeft <= 0) { timeLeft = 0; die('time'); return; }
+
+  // --- demo autopilot: hold to hook, release at the swing peak ---
+  if (DEMO) autopilot();
+
+  // --- input: hook ---
+  if (holding && !hooked) fireHook();
+  if (!holding && hooked) { hooked = null; lastReleaseAt = elapsed; }
+
+  // --- physics ---
+  robot.vy += GRAV * dt;
+  if (keys.ArrowLeft || keys.a) robot.vx -= 520 * dt;
+  if (keys.ArrowRight || keys.d) robot.vx += 520 * dt;
+  robot.vx = Math.max(-760, Math.min(760, robot.vx));
+  robot.vy = Math.max(-1250, Math.min(1250, robot.vy));
+  robot.x += robot.vx * dt;
+  robot.y += robot.vy * dt;
+  robot.x = Math.max(24, Math.min(W - 24, robot.x));
+  if (robot.x <= 24 || robot.x >= W - 24) robot.vx *= -0.4;
+
+  // --- rope constraint (pendulum) ---
+  if (hooked) {
+    if (hookAnim > 0) hookAnim -= dt;
+    ropeLen = Math.max(100, ropeLen - 95 * dt);   // reel in while holding
+    const dx = robot.x - hooked.x, dy = robot.y - hooked.y;
+    const d = Math.hypot(dx, dy) || 1;
+    const nx = dx / d, ny = dy / d;
+    if (d > ropeLen) {
+      robot.x = hooked.x + nx * ropeLen;
+      robot.y = hooked.y + ny * ropeLen;
+      const vr = robot.vx * nx + robot.vy * ny;  // kill outward radial velocity
+      if (vr > 0) { robot.vx -= vr * nx; robot.vy -= vr * ny; }
+    }
+    // pump: push along the swing's tangential direction so the amplitude grows,
+    // but cap the swing speed — a wild whip is unplayable and uncatchable
+    const tx = -ny, ty = nx;
+    const vt = robot.vx * tx + robot.vy * ty;
+    if (Math.abs(vt) < 430) {
+      const pump = 1400 * Math.sign(vt || 1);
+      robot.vx += pump * tx * dt;
+      robot.vy += pump * ty * dt;
+    }
+  }
+  if (robot.vx > 8) robot.face = 1; else if (robot.vx < -8) robot.face = -1;
+
+  // --- height / camera ---
+  const hPx = Math.max(0, startY - robot.y);
+  if (hPx > maxHeightPx) maxHeightPx = hPx;
+  const targetCam = Math.min(0, robot.y - H * 0.42);
+  camY += (targetCam - camY) * Math.min(1, dt * 6);
+
+  // --- cells ---
+  for (const c of cells) {
+    if (c.got) continue;
+    if (Math.hypot(c.x - robot.x, c.y - robot.y) < 42) {
+      c.got = true; cellsGot++;
+      burst(c.x, c.y, 10, '#ffe14d');
+    }
+  }
+  // --- drones ---
+  for (const dr of drones) {
+    dr.x += dr.vx * dt;
+    if (dr.x < -50) dr.x = W + 40;
+    if (dr.x > W + 50) dr.x = -40;
+    if (Math.abs(dr.y - robot.y) < 700 && Math.hypot(dr.x - robot.x, dr.y - robot.y) < 38) {
+      die('drone'); return;
+    }
+  }
+  // --- fell ---
+  if (robot.y - camY > H + 90 || robot.y > startY + 500) { die('fall'); return; }
+
+  // --- particles ---
+  for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 300 * dt; p.life -= dt; }
+  particles = particles.filter(p => p.life > 0);
+
+  // --- keep world generated ahead ---
+  const topA = anchors[anchors.length - 1];
+  if (topA.y > camY - 1400) {
+    for (let i = 0; i < 8; i++) {
+      const na = genAnchor(anchors[anchors.length - 1], anchors.length);
+      anchors.push(na);
+      if (rng() < 0.7) cells.push({
+        x: (anchors[anchors.length - 2].x + na.x) / 2 + (rng() - 0.5) * 160,
+        y: (anchors[anchors.length - 2].y + na.y) / 2 + (rng() - 0.5) * 60,
+        got: false, ph: rng() * 6.28
+      });
+    }
+    const lastDr = drones[drones.length - 1];
+    for (let i = 0; i < 4; i++) drones.push({
+      y: lastDr.y - 520 - i * 520 - rng() * 200,
+      x: rng() * W, vx: (70 + rng() * 90) * (rng() < 0.5 ? -1 : 1), ph: rng() * 6.28
+    });
+  }
+}
+
+let hookedAt = 0;
+function autopilot() {
+  // Hook eagerly: as soon as an anchor is in range above, grab it — the rope
+  // redirects the flight upward. Release at the swing peak toward the next
+  // anchor. Steer in the air toward the next anchor while flying.
+  if (!hooked) {
+    const a = nearestAnchor();
+    if (a) {
+      holding = true;
+      keys.ArrowLeft = a.x < robot.x - 20;
+      keys.ArrowRight = a.x > robot.x + 20;
+    } else {
+      holding = false;
+      keys.ArrowLeft = false; keys.ArrowRight = false;
+    }
+    return;
+  }
+  keys.ArrowLeft = false; keys.ArrowRight = false;
+  // Release when the robot has swung up high on the next anchor's side and
+  // is moving fast toward it — position + velocity, no angle wrapping at the
+  // top of the swing. Never release while plummeting: the rope may be slack
+  // and the robot in free fall inside it.
+  const dx = robot.x - hooked.x, dy = robot.y - hooked.y;
+  const next = anchors.find(a => a.idx === hooked.idx + 1);
+  const dir = next ? Math.sign(next.x - hooked.x) || 1 : 1;
+  const sideOk = Math.sign(dx) === dir || Math.abs(dx) < 30;
+  const movingToward = (dir > 0 && robot.vx > 150) || (dir < 0 && robot.vx < -150);
+  const highEnough = robot.y < hooked.y + ropeLen * 0.4;
+  const speed = Math.hypot(robot.vx, robot.vy);
+  if (sideOk && movingToward && highEnough && speed > 300 && robot.vy < 300) {
+    holding = false;
+  } else if (elapsed - hookedAt > 3 && sideOk && movingToward && robot.vy < 400) {
+    holding = false;                              // safety: never hang forever
+  }
+}
+
+// ---- rendering ----
+function drawSkyline(layer, parallax, color, winColor) {
+  const off = camY * parallax;
+  for (const b of buildings[layer]) {
+    const sy = b.y - off;
+    if (sy < -700 || sy > H + 100) continue;
+    ctx.fillStyle = color;
+    ctx.fillRect(b.x, sy - b.h, b.w, b.h + 700);
+    // lit windows
+    ctx.fillStyle = winColor;
+    const cols = Math.floor(b.w / 26), rows = Math.floor(b.h / 34);
+    for (let cx = 0; cx < cols; cx++) {
+      for (let cy = 0; cy < rows; cy++) {
+        if (hash(b.seed * 100 + cx * 7 + cy * 13) < 0.28) {
+          ctx.globalAlpha = 0.5 + 0.5 * hash(b.seed + cx + cy * 3);
+          ctx.fillRect(b.x + 8 + cx * 26, sy - b.h + 12 + cy * 34, 12, 16);
+        }
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+}
+
+function draw() {
+  // sky
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0b0620'); g.addColorStop(0.55, '#12082e'); g.addColorStop(1, '#070312');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // stars
+  ctx.fillStyle = '#8f86c9';
+  for (let i = 0; i < 90; i++) {
+    const sx = hash(i * 3.1) * W, sy = ((hash(i * 7.7) * 2400 - camY * 0.05) % (H + 40) + H + 40) % (H + 40) - 20;
+    ctx.globalAlpha = 0.25 + 0.55 * hash(i * 13.3);
+    ctx.fillRect(sx, sy, 2.5, 2.5);
+  }
+  ctx.globalAlpha = 1;
+  // moon
+  ctx.fillStyle = '#ffe9f6';
+  ctx.beginPath(); ctx.arc(W - 150, 150 - camY * 0.02, 52, 0, 6.283); ctx.fill();
+  ctx.fillStyle = '#e8b8d8';
+  ctx.beginPath(); ctx.arc(W - 168, 138 - camY * 0.02, 10, 0, 6.283); ctx.fill();
+  ctx.beginPath(); ctx.arc(W - 132, 168 - camY * 0.02, 7, 0, 6.283); ctx.fill();
+
+  drawSkyline(0, 0.25, '#171036', 'rgba(255,46,136,0.5)');
+  drawSkyline(1, 0.5, '#1d1145', 'rgba(46,230,255,0.55)');
+  drawSkyline(2, 0.85, '#251356', 'rgba(255,225,77,0.6)');
+
+  const S = v => v - camY;   // world -> screen y
+
+  // anchors (rooftop beacons)
+  for (const a of anchors) {
+    const sy = S(a.y);
+    if (sy < -60 || sy > H + 60) continue;
+    const pulse = 0.7 + 0.3 * Math.sin(elapsed * 4 + a.pulse);
+    ctx.strokeStyle = 'rgba(46,230,255,' + pulse + ')';
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(a.x, sy, 14, 0, 6.283); ctx.stroke();
+    ctx.fillStyle = '#2ee6ff';
+    ctx.beginPath(); ctx.arc(a.x, sy, 5, 0, 6.283); ctx.fill();
+    // little rooftop platform
+    ctx.fillStyle = '#2a1a5e';
+    ctx.fillRect(a.x - 34, sy + 10, 68, 10);
+    ctx.fillStyle = 'rgba(46,230,255,0.5)';
+    ctx.fillRect(a.x - 34, sy + 10, 68, 2);
+  }
+
+  // cells
+  for (const c of cells) {
+    if (c.got) continue;
+    const sy = S(c.y);
+    if (sy < -40 || sy > H + 40) continue;
+    const bob = Math.sin(elapsed * 3 + c.ph) * 6;
+    const r = 13 + Math.sin(elapsed * 5 + c.ph) * 2;
+    ctx.save();
+    ctx.translate(c.x, sy + bob); ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = '#ffe14d';
+    ctx.shadowColor = '#ffe14d'; ctx.shadowBlur = 18;
+    ctx.fillRect(-r / 1.4, -r / 1.4, r * 1.4, r * 1.4);
+    ctx.restore();
+    ctx.shadowBlur = 0;
+  }
+
+  // drones
+  for (const dr of drones) {
+    const sy = S(dr.y);
+    if (sy < -60 || sy > H + 60) continue;
+    const blink = (Math.sin(elapsed * 6 + dr.ph) > 0) ? '#ff5a5a' : '#ff2e88';
+    ctx.fillStyle = '#3a0d24';
+    ctx.beginPath();
+    ctx.moveTo(dr.x - 26, sy); ctx.lineTo(dr.x + 26, sy); ctx.lineTo(dr.x, sy + 16);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = blink;
+    ctx.beginPath(); ctx.arc(dr.x, sy + 2, 6, 0, 6.283); ctx.fill();
+    ctx.fillStyle = 'rgba(255,90,90,0.7)';
+    ctx.fillRect(dr.x - 26, sy - 3, 52, 3);
+  }
+
+  // rope + hook
+  const rx = robot.x, ry = S(robot.y);
+  if (hooked) {
+    const hx = hooked.x, hy = S(hooked.y);
+    ctx.strokeStyle = '#cfe9ff'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(rx, ry - 6); ctx.lineTo(hx, hy); ctx.stroke();
+    ctx.fillStyle = '#2ee6ff';
+    ctx.beginPath(); ctx.arc(hx, hy, 6, 0, 6.283); ctx.fill();
+  }
+
+  // particles
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life * 2);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, S(p.y), 4, 0, 6.283); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // robot
+  ctx.save();
+  ctx.translate(rx, ry);
+  ctx.rotate(Math.max(-0.5, Math.min(0.5, robot.vx * 0.0006)));
+  // thruster flame when falling fast
+  if (state === 'playing' && robot.vy > 500) {
+    ctx.fillStyle = 'rgba(255,122,26,0.85)';
+    ctx.beginPath(); ctx.moveTo(-7, 15); ctx.lineTo(0, 15 + 18 + Math.sin(elapsed * 40) * 6); ctx.lineTo(7, 15); ctx.closePath(); ctx.fill();
+  }
+  ctx.fillStyle = '#16233d';
+  ctx.strokeStyle = '#2ee6ff'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(0, 0, 16, 0, 6.283); ctx.fill(); ctx.stroke();
+  // visor
+  ctx.fillStyle = '#0b0620';
+  ctx.beginPath(); ctx.arc(robot.face * 4, -2, 9, 0, 6.283); ctx.fill();
+  ctx.fillStyle = '#ff2e88';
+  ctx.beginPath(); ctx.arc(robot.face * 7, -2, 3.2, 0, 6.283); ctx.fill();
+  // antenna
+  ctx.strokeStyle = '#2ee6ff'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, -16); ctx.lineTo(robot.face * 6, -26); ctx.stroke();
+  ctx.fillStyle = (Math.sin(elapsed * 8) > 0) ? '#ffe14d' : '#ff2e88';
+  ctx.beginPath(); ctx.arc(robot.face * 6, -27, 3.5, 0, 6.283); ctx.fill();
+  ctx.restore();
+
+  // ---- HUD ----
+  ctx.fillStyle = 'rgba(7,3,18,0.55)';
+  ctx.fillRect(0, 0, W, 96);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 34px system-ui, sans-serif';
+  ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+  ctx.fillText('SKY HOOK', 24, 44);
+  ctx.fillStyle = '#2ee6ff';
+  ctx.font = '700 40px system-ui, sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(String(score()), W - 24, 46);
+  ctx.fillStyle = '#cbb8ff';
+  ctx.font = '500 24px system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(Math.floor(maxHeightPx / 10) + ' m  ·  ' + cellsGot + ' cells', 24, 82);
+  ctx.fillStyle = timeLeft <= 10 ? '#ff5a5a' : '#ffe14d';
+  ctx.textAlign = 'right';
+  ctx.fillText(Math.ceil(timeLeft) + 's', W - 24, 82);
+  // hook-range hint: faint line to the nearest anchor while playing
+  if (state === 'playing' && !hooked) {
+    const a = nearestAnchor();
+    if (a) {
+      ctx.strokeStyle = 'rgba(46,230,255,0.35)';
+      ctx.setLineDash([6, 8]); ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(rx, ry); ctx.lineTo(a.x, S(a.y)); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+
+  if (state === 'title') {
+    ctx.fillStyle = 'rgba(7,3,18,0.72)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ff2e88';
+    ctx.font = '800 92px system-ui, sans-serif';
+    ctx.fillText('SKY HOOK', W / 2, H * 0.32);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '600 34px system-ui, sans-serif';
+    ctx.fillText('one prompt. one robot. one hook.', W / 2, H * 0.32 + 62);
+    ctx.fillStyle = '#2ee6ff';
+    ctx.font = '500 30px system-ui, sans-serif';
+    ctx.fillText('HOLD to fire the hook at the next rooftop', W / 2, H * 0.52);
+    ctx.fillText('RELEASE at the peak to fly', W / 2, H * 0.52 + 48);
+    ctx.fillText('grab cells · dodge drones · 60 seconds', W / 2, H * 0.52 + 96);
+    ctx.fillStyle = '#ffe14d';
+    ctx.font = '700 36px system-ui, sans-serif';
+    ctx.fillText(DEMO ? '▶ demo running…' : '▶ TAP OR PRESS SPACE TO CLIMB', W / 2, H * 0.68);
+    if (best > 0) {
+      ctx.fillStyle = '#cbb8ff'; ctx.font = '500 28px system-ui, sans-serif';
+      ctx.fillText('best score: ' + best, W / 2, H * 0.68 + 56);
+    }
+  }
+
+  if (state === 'over') {
+    ctx.fillStyle = 'rgba(7,3,18,0.78)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ff2e88';
+    ctx.font = '800 84px system-ui, sans-serif';
+    ctx.fillText(window.__skyhook.death === 'time' ? "TIME'S UP" : 'YOU FELL', W / 2, H * 0.36);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '700 44px system-ui, sans-serif';
+    ctx.fillText('SCORE  ' + score(), W / 2, H * 0.36 + 84);
+    ctx.fillStyle = '#cbb8ff';
+    ctx.font = '500 30px system-ui, sans-serif';
+    ctx.fillText(Math.floor(maxHeightPx / 10) + ' m climbed  ·  ' + cellsGot + ' cells', W / 2, H * 0.36 + 140);
+    ctx.fillStyle = '#ffe14d';
+    ctx.font = '700 34px system-ui, sans-serif';
+    ctx.fillText('BEST  ' + best, W / 2, H * 0.36 + 196);
+    ctx.fillStyle = '#2ee6ff';
+    ctx.font = '700 36px system-ui, sans-serif';
+    ctx.fillText('▶ TAP TO CLIMB AGAIN', W / 2, H * 0.58);
+  }
+}
+
+// ---- input ----
+function press() {
+  if (state === 'title') { state = 'playing'; }
+  else if (state === 'over') { reset(); state = 'playing'; }
+  holding = true;
+}
+function release() { holding = false; }
+canvas.addEventListener('pointerdown', e => { e.preventDefault(); press(); });
+window.addEventListener('pointerup', release);
+window.addEventListener('pointercancel', release);
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); if (!e.repeat) press(); }
+  keys[e.code] = true;
+});
+window.addEventListener('keyup', e => {
+  if (e.code === 'Space' || e.code === 'ArrowUp') release();
+  keys[e.code] = false;
+});
+window.addEventListener('contextmenu', e => e.preventDefault());
+
+// ---- state exposed for testing / video capture ----
+window.__skyhook = {
+  get state() { return state; },
+  get score() { return score(); },
+  get heightM() { return Math.floor(maxHeightPx / 10); },
+  get cells() { return cellsGot; },
+  get timeLeft() { return timeLeft; },
+  get x() { return robot ? robot.x : 0; },
+  get y() { return robot ? robot.y : 0; },
+  get hooked() { return hooked ? hooked.idx : null; },
+  get vx() { return robot ? Math.round(robot.vx) : 0; },
+  get vy() { return robot ? Math.round(robot.vy) : 0; },
+  get holding() { return holding; },
+  // advance the simulation n fixed steps and redraw (manual/demo capture)
+  step(n) { for (let i = 0; i < n; i++) step(STEP); draw(); },
+  death: null
+};
+
+// ---- main loop (fixed timestep) ----
+reset();
+if (DEMO) state = 'playing';
+if (MANUAL) draw();   // first frame ready; the caller steps from here
+let last = performance.now(), acc = 0;
+function frame(now) {
+  const dtMs = Math.min(100, now - last);
+  last = now;
+  acc += dtMs / 1000;
+  let n = 0;
+  while (acc >= STEP && n < 5) { step(STEP); acc -= STEP; n++; }
+  if (n === 5) acc = 0;
+  draw();
+  requestAnimationFrame(frame);
+}
+if (!MANUAL) requestAnimationFrame(frame);
+</script>
+</body>
+</html>
